@@ -1,0 +1,151 @@
+diff --git a/server/reward-points.mjs b/server/reward-points.mjs
+new file mode 100644
+--- /dev/null
++++ b/server/reward-points.mjs
+@@ -0,0 +1,20 @@
++export async function rewardRequest(env, path, body) {
++  const url = new URL('/api/' + path, env.POINTS_API_BASE);
++  if (url.protocol !== 'https:' || !env.WEBSITE_API_SECRET) throw Error('Invalid points configuration');
++  const response = await fetch(url, {
++    method: body ? 'POST' : 'GET',
++    headers: { Authorization: 'Bearer ' + env.WEBSITE_API_SECRET, 'Content-Type': 'application/json' },
++    body: JSON.stringify(body), redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(6000)
++  });
++  const result = await response.json();
++  if (!response.ok || !result.success) throw Error('Points service unavailable');
++  return result.data;
++}
++
++export async function rewardBalance(env, id) {
++  if (!env.POINTS_API_BASE && !env.WEBSITE_API_SECRET) return {points:0};
++  const data = await rewardRequest(env,'points?userId=' + encodeURIComponent(id));
++  if (data.userId !== id || typeof data.bound !== 'boolean' || !Number.isSafeInteger(data.points) || data.points < 0)
++    throw Error('Invalid reward balance');
++  return {points:data.points, bound:data.bound};
++}
+diff --git a/cloud-functions/api/wechat-points.js b/cloud-functions/api/wechat-points.js
+new file mode 100644
+--- /dev/null
++++ b/cloud-functions/api/wechat-points.js
+@@ -0,0 +1,15 @@
++import {json,read} from '../../server/account.mjs';
++import {rewardRequest} from '../../server/reward-points.mjs';
++
++export async function onRequest({request,env}) {
++  const player = await read({request,env},'player');
++  if (!player) return json(null,401);
++  if (request.headers.get('x-player') !== player.sub) return json(null,403);
++  try {
++    if (request.method === 'GET')
++      return json(await rewardRequest(env,'history?userId=' + encodeURIComponent(player.sub)));
++    if (request.method !== 'POST') return json(null,405);
++    if (request.headers.get('origin') !== new URL(env.SITE_URL).origin) return json(null,403);
++    return json(await rewardRequest(env,'website/bind-code',{userId:player.sub,displayName:player.name}));
++  } catch { return json('微信积分服务暂不可用',503); }
++}
+diff --git a/cloud-functions/api/points.js b/cloud-functions/api/points.js
+--- a/cloud-functions/api/points.js
++++ b/cloud-functions/api/points.js
+@@ -1,5 +1,6 @@
+ import {redis,completedDays} from '../../server/ledger.mjs';
+ import {json,read} from '../../server/account.mjs';
++import {rewardBalance} from '../../server/reward-points.mjs';
+ import {DAILY_POINTS} from '../../shared/daily.mjs';
+ import {offers} from '../../shared/exchange.mjs';
+ 
+@@ -21,15 +22,19 @@
+   if(!write && request.method!=='GET') return json(null,405);
+   if(write && request.headers.get('origin')!==new URL(env.SITE_URL).origin) return json(null,403);
+   const days=await completedDays(player.sub);
+-  const earned=days*DAILY_POINTS;
++  let reward;
++  try { reward=await rewardBalance(env,player.sub); }
++  catch { return json('微信积分查询失败，请稍后重试',503); }
++  const earned=days*DAILY_POINTS+reward.points;
++  const wechat=reward.bound===undefined ? {} : {wechatBound:reward.bound,adPoints:reward.points};
+   const key='minigamehub:points:'+player.sub;
+   // Never display gross earnings as spendable when the debit ledger is offline.
+   if(!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN)
+-    return write?json('兑换服务尚未配置',503):json({earned,days,balance:null});
++    return write?json('兑换服务尚未配置',503):json({earned,days,balance:null,...wechat});
+   try{
+     if(!write){
+       const spent=Number(await redis(env,['HGET',key,'spent']) || 0);
+-      return json({earned,balance:earned-spent,days});
++      return json({earned,balance:earned-spent,days,...wechat});
+     }
+     const body=await request.json().catch(()=>null);
+     if(!body || !Object.hasOwn(offers,body.game) || !/^[a-f0-9-]{36}$/.test(body.id)) return json('兑换参数无效',400);
+diff --git a/cloud-functions/api/admin.js b/cloud-functions/api/admin.js
+--- a/cloud-functions/api/admin.js
++++ b/cloud-functions/api/admin.js
+@@ -2,6 +2,7 @@
+ import {createHash} from 'node:crypto';
+ import {read,json,isAdmin,accountStore} from '../../server/account.mjs';
+ import {redis,completedDays} from '../../server/ledger.mjs';
++import {rewardBalance} from '../../server/reward-points.mjs';
+ import {DAILY_POINTS} from '../../shared/daily.mjs';
+ 
+ async function erasePlayer(id,env){
+@@ -39,7 +40,10 @@
+   if(body.action==='points'){
+     if(!Number.isSafeInteger(body.amount) || body.amount<0 || body.amount>2147483647) return json('请输入有效积分',400);
+     if(await access.get('deleted/'+id)) return json('账号已删除',409);
+-    const earned=await completedDays(id)*DAILY_POINTS;
++    let reward;
++    try { reward=await rewardBalance(env,id); }
++    catch { return json('微信积分查询失败，请稍后重试',503); }
++    const earned=await completedDays(id)*DAILY_POINTS+reward.points;
+     // Balance is earned minus spent. A negative spent value represents an admin credit.
+     await redis(env,['HSET','minigamehub:points:'+id,'spent',String(earned-body.amount)]);
+     return json(true);
+diff --git a/src/components/SitePoints.tsx b/src/components/SitePoints.tsx
+--- a/src/components/SitePoints.tsx
++++ b/src/components/SitePoints.tsx
+@@ -3,9 +3,29 @@
+ import {DAILY_POINTS} from '../../shared/daily.mjs';
+ 
+ export default function SitePoints({player}:{player:string}) {
+-  const [record,setRecord]=useState<{balance:number|null;earned?:number;days:number}>();
++  const [record,setRecord]=useState<{balance:number|null;earned?:number;days:number;wechatBound?:boolean;adPoints?:number}>();
+   const [failed,setFailed]=useState(false);
+   const [attempt,setAttempt]=useState(0);
++  const [code,setCode]=useState('');
++  const [message,setMessage]=useState('');
++  const [busy,setBusy]=useState(false);
++  const [rows,setRows]=useState<{time:number;points:number;trans_id:string}[]>();
++  async function wechat(bind:boolean) {
++    setBusy(true); setMessage('');
++    try {
++      const response=await fetch('/api/wechat-points',{method:bind?'POST':'GET',cache:'no-store',headers:{'x-player':player}});
++      if(!response.ok) throw Error();
++      const data=await response.json();
++      if(bind) setCode(data.bindCode+'（'+Math.ceil(data.expiresIn/60)+' 分钟有效）');
++      else setRows(data);
++    } catch { setMessage('微信积分服务暂不可用，请重试'); }
++    finally { setBusy(false); }
++  }
++  useEffect(()=>{
++    const refresh=()=>setAttempt(n=>n+1);
++    window.addEventListener('focus',refresh);
++    return ()=>window.removeEventListener('focus',refresh);
++  },[]);
+   useEffect(()=>{
+     const controller=new AbortController();
+     async function load() {
+@@ -23,5 +43,15 @@
+       record ? <p><strong className="text-2xl">{record.balance===null ? "累计 "+record.earned+" 分（兑换未开放）" : "可用 "+record.balance+" 分"}</strong> · 累计完成 {record.days} 天挑战</p> :
+       <p role="status">正在读取积分…</p>}
+     <p className="mt-2 text-sm">完成每日挑战可获得 {DAILY_POINTS} 分，每天一次。</p>
++    {record?.wechatBound!==undefined && <div className="mt-3 border-t pt-3">
++      <p>微信小程序 · {record.wechatBound?'已绑定':'未绑定'} · 累计奖励 {record.adPoints} 分</p>
++      <button disabled={busy} className="mt-2 underline" onClick={()=>wechat(!record.wechatBound)}>
++        {record.wechatBound?'查看近期奖励':'生成微信绑定码'}
++      </button>
++      {code && !record.wechatBound && <p>请在积分助手中输入 {code}</p>}
++      <button className="ml-3 underline" onClick={()=>setAttempt(n=>n+1)}>刷新积分</button>
++      {message && <p role="status">{message}</p>}
++      {rows && (rows.length ? <ul>{rows.map(row=><li key={row.trans_id}>{new Date(row.time).toLocaleString()} · +{row.points} 分 · 已到账</li>)}</ul> : <p>暂无奖励记录</p>)}
++    </div>}
+   </section>;
+ }

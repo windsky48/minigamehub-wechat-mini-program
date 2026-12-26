@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+.env.local
+.npm-cache/
+.edgeone/
+project.private.config.json
