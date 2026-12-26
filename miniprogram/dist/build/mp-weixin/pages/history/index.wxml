@@ -1,0 +1,1 @@
+<view class="wrap"><view wx:if="{{a}}" class="card">{{b}}</view><view wx:for="{{c}}" wx:for-item="row" wx:key="f" class="card"><view class="row"><text>激励视频奖励</text><text style="color:#087559">+{{row.a}} 积分</text></view><view class="note">{{row.b}} · {{row.c}}</view><view class="note">交易号 {{row.d}}…{{row.e}}</view></view></view>

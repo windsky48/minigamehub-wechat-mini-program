@@ -1,0 +1,14 @@
+{
+  "pages": [
+    "pages/index/index",
+    "pages/bind/index",
+    "pages/history/index",
+    "pages/privacy/index"
+  ],
+  "window": {
+    "navigationBarBackgroundColor": "#f3f6f3",
+    "backgroundColor": "#f3f6f3",
+    "navigationBarTextStyle": "black"
+  },
+  "usingComponents": {}
+}
